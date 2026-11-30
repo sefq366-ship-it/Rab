@@ -18,6 +18,7 @@ from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
+    InputRichMessage,  # <-- Для Rich Messages
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -30,8 +31,6 @@ from emoji_index import emoji_index
 #  КОНСТАНТЫ
 # ================================================================ #
 ADMIN_ID = 1012040843
-# Укажи BOT_DB_PATH в панели Bothost на постоянный путь/том, если он доступен.
-# По умолчанию база лежит рядом с bot.py.
 DB_PATH = os.getenv("BOT_DB_PATH", str(Path(__file__).resolve().with_name("bot.db")))
 MAX_QUANTITY = 20
 TZ = pytz.timezone("Asia/Yekaterinburg")
@@ -45,7 +44,6 @@ router = Router()
 #  БАЗА ДАННЫХ
 # ================================================================ #
 async def _ensure_column(db, table: str, column: str, ddl: str) -> None:
-    """Добавляет колонку, если её ещё нет (мягкая миграция без потери данных)."""
     cur = await db.execute(f"PRAGMA table_info({table})")
     cols = {row[1] for row in await cur.fetchall()}
     if column not in cols:
@@ -53,7 +51,6 @@ async def _ensure_column(db, table: str, column: str, ddl: str) -> None:
 
 
 async def init_db() -> None:
-    # Создаём каталог базы, если BOT_DB_PATH указывает в отдельную папку.
     Path(DB_PATH).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(DB_PATH, timeout=30) as db:
         await db.execute("PRAGMA journal_mode=WAL")
@@ -107,14 +104,12 @@ async def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_mixes_user_date ON mixes(user_id, date);
         """)
-        # --- Мягкая миграция: вес замеса (граммы) ---
         await _ensure_column(db, "mixes", "weight_g", "INTEGER")
         await db.commit()
 
 
 # --- Продукты ---
 async def get_products_by_alias(alias: str) -> list[dict]:
-    """Все продукты, у которых есть такой синоним (может быть >1)."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("""
@@ -154,7 +149,6 @@ async def create_product(canonical_name: str, emoji: str = "📦") -> int:
 
 
 async def add_alias(product_id: int, alias: str) -> None:
-    """Добавляет синоним продукту. Дубликат пары (alias, product) игнорируется."""
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             await db.execute(
@@ -339,7 +333,6 @@ async def reduce_last_mix(user_id: int, remove_qty: int) -> bool:
     remaining = last["quantity"] - remove_qty
     async with aiosqlite.connect(DB_PATH) as db:
         if remaining > 0:
-            # Пропорционально уменьшаем вес, если он был указан.
             new_weight = last["weight_g"]
             if new_weight:
                 try:
@@ -597,6 +590,8 @@ def undo_keyboard(quantity: int) -> InlineKeyboardMarkup:
 
 
 def emoji_suggest_keyboard(emojis: list[str], product_id: int) -> InlineKeyboardMarkup:
+    if not emojis:
+        emojis = ["📦", "🎁", "⭐", "🔥", "💎", "🏆", "⚡", "🎯"]
     kb = InlineKeyboardBuilder()
     for e in emojis:
         kb.button(text=e, callback_data=f"emoji_set:{product_id}:{e}")
@@ -681,13 +676,22 @@ def new_product_mode_keyboard(alias: str) -> InlineKeyboardMarkup:
 
 
 def weight_keyboard() -> InlineKeyboardMarkup:
-    """Только пропуск и отмена — быстрые подсказки веса убраны.
-    Вес вводится текстом (поддерживаются значения до 1000 кг).
-    """
     kb = InlineKeyboardBuilder()
+    for g in (500, 1000, 1500, 2000, 2500, 3000, 3500, 4000):
+        kb.button(text=f"{g/1000:g} кг", callback_data=f"weight:{g}")
+    kb.button(text="✏️ Другое", callback_data="weight_other")
     kb.button(text="⏭ Пропустить", callback_data="weight_skip")
     kb.button(text="❌ Отмена", callback_data="cancel")
-    kb.adjust(1, 1)
+    kb.adjust(4, 4, 1, 1, 1)
+    return kb.as_markup()
+
+
+def weight_unit_keyboard(value: float) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"{value:g} кг", callback_data=f"wunit:{int(round(value*1000))}")
+    kb.button(text=f"{value:g} г", callback_data=f"wunit:{int(round(value))}")
+    kb.button(text="❌ Отмена", callback_data="cancel")
+    kb.adjust(2, 1)
     return kb.as_markup()
 
 
@@ -768,7 +772,6 @@ def brand_keyboard(items: list[dict]) -> InlineKeyboardMarkup:
 
 
 def alias_choice_keyboard(products: list[dict], alias: str) -> InlineKeyboardMarkup:
-    """Выбор расшифровки или добавление ещё одного продукта к сокращению."""
     kb = InlineKeyboardBuilder()
     for p in products:
         kb.button(text=f"{p['emoji']} {p['canonical_name']}",
@@ -1026,8 +1029,6 @@ async def _day_details(user_id: int, d: str) -> list[dict]:
 
 
 def _equipment_block(by_eq: list[dict]) -> list[str]:
-    """Строки блока «по оборудованию»:
-       название — вес — количество замесов."""
     if not by_eq:
         return []
     lines = ["", "🔧 По оборудованию:"]
@@ -1039,7 +1040,44 @@ def _equipment_block(by_eq: list[dict]) -> list[str]:
     return lines
 
 
+def build_rich_table(details: list[dict]) -> str:
+    """Строит HTML-таблицу для Rich Messages (с рамками и зеброй)."""
+    html = ['<table bordered striped compact>']
+    # Заголовок
+    html.append('<tr>')
+    html.append('<th align="left">Бренд</th>')
+    html.append('<th align="left">Наименование</th>')
+    html.append('<th align="right">Вес</th>')
+    html.append('<th align="center">Время</th>')
+    html.append('</tr>')
+
+    # Строки
+    for r in details:
+        brand = r.get("brand_name") or "—"
+        name = r["canonical_name"]
+        if r["quantity"] > 1:
+            name = f"{name} ×{r['quantity']}"
+        weight = format_weight(r["weight_g"]) if r["weight_g"] else "—"
+        dt = str(r.get("created_at") or "")
+        time_part = dt.split(" ")[1][:5] if " " in dt else "—"
+
+        # Экранирование HTML-спецсимволов
+        brand = brand.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        html.append('<tr>')
+        html.append(f'<td align="left">{brand}</td>')
+        html.append(f'<td align="left">{name}</td>')
+        html.append(f'<td align="right">{weight}</td>')
+        html.append(f'<td align="center">{time_part}</td>')
+        html.append('</tr>')
+
+    html.append('</table>')
+    return "".join(html)
+
+
 async def stats_day(user_id: int) -> str:
+    """Возвращает HTML-представление сводки за день (без Rich-обёртки)."""
     today = datetime.now(TZ).date()
     d_str = str(today)
     details = await _day_details(user_id, d_str)
@@ -1049,18 +1087,12 @@ async def stats_day(user_id: int) -> str:
     total = sum(r["quantity"] for r in details)
     total_weight = sum((r["weight_g"] or 0) for r in details)
     first, last = await _day_times(user_id, d_str)
-    lines = [f"📅 <b>{human_date(today)}</b> ({WEEKDAYS_RU[today.weekday()]})", ""]
-    for r in details:
-        q = f" ×{r['quantity']}" if r["quantity"] > 1 else ""
-        w = f" · {format_weight(r['weight_g'])}" if r["weight_g"] else ""
-        lines.append(f"{r['emoji']} {r['canonical_name']}{q}{w}")
-        parts = []
-        if r.get("equipment_name"):
-            parts.append(f"🔧 {r['equipment_name']}")
-        if r.get("brand_name"):
-            parts.append(f"🏷 {r['brand_name']}")
-        if parts:
-            lines.append("   " + " | ".join(parts))
+
+    table_html = build_rich_table(details)
+
+    lines = [f"📅 <b>{human_date(today)}</b> ({WEEKDAYS_RU[today.weekday()]})", "",
+             table_html]
+
     by_eq = await _by_equipment(user_id, "date = ?", (d_str,))
     lines += _equipment_block(by_eq)
     lines += ["", "───────────────", f"📦 Всего: <b>{format_mixes(total)}</b>"]
@@ -1219,6 +1251,7 @@ class MixFlow(StatesGroup):
     waiting_new_equipment = State()
     waiting_new_brand = State()
     waiting_weight = State()
+    waiting_weight_unit = State()
 
 
 class AliasConflict(StatesGroup):
@@ -1250,6 +1283,7 @@ class EditMix(StatesGroup):
     waiting_new_brand = State()
     waiting_quantity = State()
     waiting_weight = State()
+    waiting_weight_unit = State()
 
 
 # ================================================================ #
@@ -1266,47 +1300,53 @@ def parse_quantity(text: str) -> tuple[str, int]:
     return text, 1
 
 
-def parse_weight(text: str) -> int | None:
-    """Вес в граммах из строки.
-    Поддерживает: '1200', '1.2', '1,2', '1.2 кг', '49.72 кг', '500г'.
-    Без единицы: дробное число или значение ≤ 2000 трактуем как кг,
-    иначе — как граммы. Максимум 1000 кг.
-    """
-    text = text.strip().lower().replace(",", ".")
-    if not text:
-        return None
-    has_kg = "кг" in text or text.endswith("kg") or " kg" in text
-    has_g = ("г" in text or text.endswith("g") or " g" in text) and not has_kg
-    clean = (
-        text.replace("кг", "")
-        .replace("kg", "")
-        .replace("г", "")
-        .replace("g", "")
-        .strip()
-    )
+def parse_weight_with_unit(text: str) -> tuple[int | None, float | None]:
+    raw = text.strip().lower().replace(",", ".")
+    if not raw:
+        return None, None
+    if "кг" in raw or raw.endswith("kg"):
+        cleaned = raw.replace("кг", "").replace("kg", "").strip()
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None, None
+        if val <= 0:
+            return None, None
+        g = int(round(val * 1000))
+        if g <= 0 or g > 100000:
+            return None, None
+        return g, None
+    if raw.endswith("г") or raw.endswith("гр") or raw.endswith("g"):
+        cleaned = (raw.replace("гр", "").replace("г", "").replace("g", "").strip())
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None, None
+        if val <= 0:
+            return None, None
+        g = int(round(val))
+        if g <= 0 or g > 100000:
+            return None, None
+        return g, None
     try:
-        val = float(clean)
+        val = float(raw)
     except ValueError:
-        return None
-    if has_kg:
-        multiplier = 1000
-    elif has_g:
-        multiplier = 1
-    else:
-        # Без единицы: дробное или ≤ 1000 → килограммы, иначе граммы.
-        if ("." in clean) or (0.01 <= val <= 1000):
-            multiplier = 1000
-        else:
-            multiplier = 1
-    g = int(round(val * multiplier))
-    # До 1000 кг включительно
-    if g <= 0 or g > 1_000_000:
-        return None
-    return g
+        return None, None
+    if val <= 0:
+        return None, None
+    return None, val
+
+
+def parse_weight(text: str) -> int | None:
+    grams, ambiguous = parse_weight_with_unit(text)
+    if grams is not None:
+        return grams
+    if ambiguous is not None:
+        return int(round(ambiguous * 1000)) if ambiguous < 50 else int(round(ambiguous))
+    return None
 
 
 async def resolve_products(text: str) -> list[dict]:
-    """Возвращает список продуктов, подходящих под сокращение (0, 1 или >1)."""
     exact = await get_products_by_alias(text)
     if exact:
         return exact
@@ -1372,16 +1412,14 @@ async def ask_brand(message: Message, state: FSMContext):
 async def ask_weight(message: Message, state: FSMContext):
     await state.set_state(MixFlow.waiting_weight)
     await message.answer(
-        "⚖️ Укажи общий вес замеса (всей партии).\n"
-        "Можно в кг (например 49.72 или 1.5 кг) или в граммах (например 1200 г).\n"
-        "Допускаются значения до 1000 кг.",
+        "⚖️ Укажи общий вес замеса (всей партии):\n"
+        "Можно ввести число с единицами (<code>1.2 кг</code>, <code>500 г</code>) "
+        "или выбрать готовое.",
         reply_markup=weight_keyboard())
 
 
 async def finish_mix(message: Message, state: FSMContext):
     data = await state.get_data()
-    # В callback-сценариях message.from_user — это сам бот, а не человек.
-    # Поэтому ID владельца замеса сохраняем в FSM при первоначальном вводе.
     user_id = int(data.get("flow_user_id") or message.from_user.id)
     product = data["flow_product"]
     qty = data["flow_qty"]
@@ -1535,15 +1573,28 @@ async def handle_text(message: Message, state: FSMContext):
         await mix_new_brand(message, state)
         return
     if current == MixFlow.waiting_weight.state:
-        g = parse_weight(message.text)
-        if g is None:
-            await message.answer(
-                "Не понял вес. Примеры: 49.72  |  1.5 кг  |  1200 г  |  250\n"
-                "Дробные числа без единицы считаются килограммами. Максимум 1000 кг.",
-                reply_markup=weight_keyboard())
+        grams, ambiguous = parse_weight_with_unit(message.text)
+        if grams is not None:
+            await state.update_data(flow_weight_g=grams)
+            await finish_mix(message, state)
             return
-        await state.update_data(flow_weight_g=g)
-        await finish_mix(message, state)
+        if ambiguous is not None:
+            await state.update_data(pending_weight_value=ambiguous)
+            await state.set_state(MixFlow.waiting_weight_unit)
+            await message.answer(
+                f"Ты ввёл <b>{ambiguous:g}</b> без единиц. Это килограммы или граммы?",
+                reply_markup=weight_unit_keyboard(ambiguous))
+            return
+        await message.answer(
+            "Не понял вес. Введи число с единицами: например <code>1.2 кг</code> "
+            "или <code>500 г</code>, либо выбери готовое:",
+            reply_markup=weight_keyboard())
+        return
+    if current == MixFlow.waiting_weight_unit.state:
+        await message.answer(
+            "Нажми одну из кнопок выше: «кг» или «г», либо «Отмена».",
+            reply_markup=weight_unit_keyboard(
+                float((await state.get_data()).get("pending_weight_value", 0))))
         return
 
     if current == EditMix.waiting_new_equipment.state:
@@ -1571,17 +1622,32 @@ async def handle_text(message: Message, state: FSMContext):
         await message.answer("✅ Количество исправлено.", reply_markup=main_menu_keyboard())
         return
     if current == EditMix.waiting_weight.state:
-        g = parse_weight(message.text)
-        if g is None:
-            await message.answer(
-                "Не понял вес. Примеры: 49.72  |  1.5 кг  |  1200 г\n"
-                "Дробные числа без единицы = кг. Максимум 1000 кг.",
-                reply_markup=cancel_keyboard())
+        grams, ambiguous = parse_weight_with_unit(message.text)
+        if grams is not None:
+            data = await state.get_data()
+            await update_mix_field(message.from_user.id, int(data["edit_mix_id"]), "weight_g", grams)
+            await state.clear()
+            await message.answer("✅ Вес исправлен.", reply_markup=main_menu_keyboard())
             return
-        data = await state.get_data()
-        await update_mix_field(message.from_user.id, int(data["edit_mix_id"]), "weight_g", g)
-        await state.clear()
-        await message.answer("✅ Вес исправлен.", reply_markup=main_menu_keyboard())
+        if ambiguous is not None:
+            data = await state.get_data()
+            await state.update_data(pending_weight_value=ambiguous,
+                                    edit_mix_id=data["edit_mix_id"])
+            await state.set_state(EditMix.waiting_weight_unit)
+            await message.answer(
+                f"Ты ввёл <b>{ambiguous:g}</b> без единиц. Это килограммы или граммы?",
+                reply_markup=weight_unit_keyboard(ambiguous))
+            return
+        await message.answer(
+            "Не понял вес. Введи число с единицами: например <code>1.2 кг</code> "
+            "или <code>500 г</code>.",
+            reply_markup=cancel_keyboard())
+        return
+    if current == EditMix.waiting_weight_unit.state:
+        await message.answer(
+            "Нажми одну из кнопок выше: «кг» или «г», либо «Отмена».",
+            reply_markup=weight_unit_keyboard(
+                float((await state.get_data()).get("pending_weight_value", 0))))
         return
 
     if current == AdminAddProduct.waiting_name.state:
@@ -1614,7 +1680,6 @@ async def handle_text(message: Message, state: FSMContext):
 
 
 async def handle_mix_text(message: Message, state: FSMContext):
-    # Сохраняем ID реального пользователя до перехода на inline-кнопки.
     await state.update_data(flow_user_id=message.from_user.id)
     raw = message.text.strip()
     name_part, qty = parse_quantity(raw)
@@ -1718,13 +1783,16 @@ async def new_product_save_name(message: Message, state: FSMContext):
     await add_alias(pid, canonical.lower())
     await state.update_data(product_id=pid, canonical=canonical, pending_qty=pending_qty)
 
-    # Режим «только расшифровка» — без эмодзи и без замеса.
     if data.get("new_product_mode") == "alias_only":
+        auto = suggest_emojis(canonical, limit=1)
+        auto_emoji = auto[0] if auto else "📦"
+        await set_emoji(pid, auto_emoji)
         await state.clear()
         if alias:
-            msg = f"✅ Расшифровка сохранена: «{alias}» → {canonical}.\nЗамес не создан."
+            msg = (f"✅ Расшифровка сохранена: «{alias}» → {auto_emoji} {canonical}.\n"
+                   f"Замес не создан.")
         else:
-            msg = f"✅ Продукт «{canonical}» добавлен в БД."
+            msg = f"✅ Продукт «{canonical}» {auto_emoji} добавлен в БД."
         await message.answer(msg, reply_markup=main_menu_keyboard())
         return
 
@@ -1860,9 +1928,28 @@ async def cb_weight_skip(call: CallbackQuery, state: FSMContext):
 async def cb_weight_other(call: CallbackQuery, state: FSMContext):
     await state.set_state(MixFlow.waiting_weight)
     await call.message.edit_text(
-        "Напиши вес (примеры: 49.72  |  1.5 кг  |  1200 г).\n"
-        "Дробные числа без единицы = кг. Максимум 1000 кг.",
+        "Напиши вес с единицами: например <code>1.2 кг</code> или <code>500 г</code>.",
         reply_markup=cancel_keyboard())
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("wunit:"))
+async def cb_wunit(call: CallbackQuery, state: FSMContext):
+    grams = int(call.data.split(":")[1])
+    current = await state.get_state()
+    await call.message.delete()
+    if current == MixFlow.waiting_weight_unit.state:
+        await state.update_data(flow_weight_g=grams, flow_user_id=call.from_user.id)
+        await state.set_state(MixFlow.waiting_weight)
+        await finish_mix(call.message, state)
+    elif current == EditMix.waiting_weight_unit.state:
+        data = await state.get_data()
+        mix_id = int(data["edit_mix_id"])
+        await update_mix_field(call.from_user.id, mix_id, "weight_g", grams)
+        await state.clear()
+        await call.message.answer("✅ Вес исправлен.", reply_markup=main_menu_keyboard())
+    else:
+        await call.message.answer("Контекст потерян, начни заново.")
     await call.answer()
 
 
@@ -1920,7 +2007,11 @@ async def cb_emoji_back(call: CallbackQuery, state: FSMContext):
     pid = int(call.data.split(":")[1])
     data = await state.get_data()
     canonical = data.get("canonical", "")
-    emojis = suggest_emojis(canonical) if canonical else ["📦"]
+    if not canonical:
+        product = await get_product(pid)
+        canonical = product["canonical_name"] if product else ""
+        await state.update_data(canonical=canonical)
+    emojis = suggest_emojis(canonical) if canonical else ["📦", "🎁", "⭐", "🔥"]
     await call.message.edit_text(f"Выбери эмодзи для «{canonical}»:",
                                  reply_markup=emoji_suggest_keyboard(emojis, pid))
     await call.answer()
@@ -2004,8 +2095,7 @@ async def cb_edit_field(call: CallbackQuery, state: FSMContext):
     elif field == "weight":
         await state.set_state(EditMix.waiting_weight)
         await call.message.edit_text(
-            "Введи вес (примеры: 49.72  |  1.5 кг  |  1200 г).\n"
-            "Дробные числа без единицы = кг. Максимум 1000 кг.",
+            "Введи вес с единицами: например <code>1.2 кг</code> или <code>500 г</code>.",
             reply_markup=cancel_keyboard())
         await call.answer()
         return
@@ -2118,8 +2208,9 @@ async def cb_undo(call: CallbackQuery):
 @router.callback_query(F.data == "report_now")
 async def cb_report_now(call: CallbackQuery):
     await call.message.delete()
-    text = await stats_day(call.from_user.id)
-    await call.message.answer(text, parse_mode="HTML")
+    # Отправляем как Rich Message
+    text_html = await stats_day(call.from_user.id)
+    await call.message.answer_rich(InputRichMessage(html=text_html))
     await call.answer()
 
 
@@ -2149,9 +2240,14 @@ async def cb_empty_add(call: CallbackQuery):
 @router.callback_query(F.data.startswith("stats:"))
 async def cb_stats(call: CallbackQuery):
     period = call.data.split(":")[1]
-    text = await build_stats(call.from_user.id, period)
-    await call.message.edit_text(text, parse_mode="HTML",
-                                 reply_markup=stats_back_keyboard())
+    text_html = await build_stats(call.from_user.id, period)
+    # Пытаемся отправить как Rich Message, если контент содержит таблицу
+    if "<table" in text_html:
+        await call.message.answer_rich(InputRichMessage(html=text_html))
+        await call.message.delete()
+    else:
+        await call.message.edit_text(text_html, parse_mode="HTML",
+                                     reply_markup=stats_back_keyboard())
     await call.answer()
 
 
@@ -2256,11 +2352,6 @@ async def admin_edit_emoji(message: Message, state: FSMContext):
 
 
 async def admin_edit_alias(message: Message, state: FSMContext):
-    """
-    Добавление сокращения через админку.
-    Проверяем: не занято ли оно другим продуктом.
-    Если занято — спрашиваем, добавить как новое или это тот же продукт.
-    """
     data = await state.get_data()
     pid = data["edit_pid"]
     alias = message.text.strip().lower()
@@ -2287,7 +2378,6 @@ async def admin_edit_alias(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("alias_admin_use:"))
 async def cb_alias_admin_use(call: CallbackQuery, state: FSMContext):
-    """Пользователь сказал: это тот же продукт, что уже есть."""
     other_pid = int(call.data.split(":")[1])
     data = await state.get_data()
     current_pid = data["edit_pid"]
@@ -2301,7 +2391,6 @@ async def cb_alias_admin_use(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "alias_admin_new")
 async def cb_alias_admin_new(call: CallbackQuery, state: FSMContext):
-    """Пользователь сказал: это другой продукт — создаём новый."""
     data = await state.get_data()
     alias = data.get("pending_alias", "")
     await state.update_data(alias=alias, pending_qty=1, new_product_mode="alias_only")
@@ -2465,11 +2554,26 @@ async def job_daily_report(bot: Bot):
     await set_day_flag(ADMIN_ID, "report_sent")
 
 
+async def job_weekly_report(bot: Bot):
+    """Автоматическая недельная сводка по пятницам в 17:00."""
+    text = await stats_week(ADMIN_ID)
+    if "замесов ещё нет" in text:
+        return
+    # Если в тексте есть таблица (Rich), отправляем как Rich Message
+    if "<table" in text:
+        await bot.send_rich_message(ADMIN_ID, InputRichMessage(html=text))
+    else:
+        await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+
+
 async def job_check_reminders(bot: Bot):
     due = await get_due_reminders()
     for r in due:
         text = await stats_day(r["user_id"])
-        await bot.send_message(r["user_id"], text, parse_mode="HTML")
+        if "<table" in text:
+            await bot.send_rich_message(r["user_id"], InputRichMessage(html=text))
+        else:
+            await bot.send_message(r["user_id"], text, parse_mode="HTML")
         await mark_reminder_sent(r["id"])
 
 
@@ -2479,6 +2583,9 @@ def setup_scheduler(bot: Bot):
     scheduler.add_job(job_ask_empty, CronTrigger(hour=16, minute=0, timezone=TZ),
                       args=[bot, "asked_16"])
     scheduler.add_job(job_daily_report, CronTrigger(hour=16, minute=45, timezone=TZ),
+                      args=[bot])
+    scheduler.add_job(job_weekly_report,
+                      CronTrigger(day_of_week="fri", hour=17, minute=0, timezone=TZ),
                       args=[bot])
     scheduler.add_job(job_check_reminders, "interval", minutes=1, args=[bot])
     scheduler.start()

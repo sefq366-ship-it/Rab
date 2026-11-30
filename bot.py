@@ -18,7 +18,7 @@ from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
-    InputRichMessage,  # <-- Для Rich Messages
+    InputRichMessage,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -31,7 +31,7 @@ from emoji_index import emoji_index
 #  КОНСТАНТЫ
 # ================================================================ #
 ADMIN_ID = 1012040843
-DB_PATH = os.getenv("BOT_DB_PATH", str(Path(__file__).resolve().with_name("bot.db")))
+DB_PATH = os.getenv("BOT_DB_PATH", "/app/data/bot.db")
 MAX_QUANTITY = 20
 TZ = pytz.timezone("Asia/Yekaterinburg")
 
@@ -1028,40 +1028,23 @@ async def _day_details(user_id: int, d: str) -> list[dict]:
         return [dict(r) for r in await cur.fetchall()]
 
 
-def _equipment_block(by_eq: list[dict]) -> list[str]:
-    if not by_eq:
-        return []
-    lines = ["", "🔧 По оборудованию:"]
-    for i, r in enumerate(by_eq, start=1):
-        name = r["equipment_name"]
-        weight = format_weight(r["total_weight_g"]) if r["total_weight_g"] else "—"
-        mixes = format_mixes(r["total_qty"])
-        lines.append(f"   {i}) {name} — {weight} — {mixes}")
-    return lines
-
-
 def build_rich_table(details: list[dict]) -> str:
-    """Строит HTML-таблицу для Rich Messages (с рамками и зеброй)."""
+    """Первая таблица — замесы. Эмодзи перед наименованием. Без времени."""
     html = ['<table bordered striped compact>']
-    # Заголовок
     html.append('<tr>')
     html.append('<th align="left">Бренд</th>')
     html.append('<th align="left">Наименование</th>')
     html.append('<th align="right">Вес</th>')
-    html.append('<th align="center">Время</th>')
     html.append('</tr>')
 
-    # Строки
     for r in details:
         brand = r.get("brand_name") or "—"
-        name = r["canonical_name"]
+        emoji = r.get("emoji") or ""
+        name = f"{emoji} {r['canonical_name']}".strip()
         if r["quantity"] > 1:
             name = f"{name} ×{r['quantity']}"
         weight = format_weight(r["weight_g"]) if r["weight_g"] else "—"
-        dt = str(r.get("created_at") or "")
-        time_part = dt.split(" ")[1][:5] if " " in dt else "—"
 
-        # Экранирование HTML-спецсимволов
         brand = brand.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -1069,7 +1052,55 @@ def build_rich_table(details: list[dict]) -> str:
         html.append(f'<td align="left">{brand}</td>')
         html.append(f'<td align="left">{name}</td>')
         html.append(f'<td align="right">{weight}</td>')
-        html.append(f'<td align="center">{time_part}</td>')
+        html.append('</tr>')
+
+    html.append('</table>')
+    return "".join(html)
+
+
+def build_equipment_rich_table(by_eq: list[dict]) -> str:
+    """Вторая таблица — по оборудованию."""
+    if not by_eq:
+        return ""
+    html = ['<table bordered striped compact>']
+    html.append('<tr>')
+    html.append('<th align="left">Оборудование</th>')
+    html.append('<th align="right">Количество</th>')
+    html.append('<th align="right">Вес</th>')
+    html.append('</tr>')
+
+    for r in by_eq:
+        name = r["equipment_name"]
+        weight = format_weight(r["total_weight_g"]) if r["total_weight_g"] else "—"
+        mixes = format_mixes(r["total_qty"])
+
+        name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        html.append('<tr>')
+        html.append(f'<td align="left">{name}</td>')
+        html.append(f'<td align="right">{mixes}</td>')
+        html.append(f'<td align="right">{weight}</td>')
+        html.append('</tr>')
+
+    html.append('</table>')
+    return "".join(html)
+
+
+def build_week_days_table(daily: dict, start: date) -> str:
+    """Таблица по дням недели: День недели | Количество замесов."""
+    html = ['<table bordered striped compact>']
+    html.append('<tr>')
+    html.append('<th align="left">День</th>')
+    html.append('<th align="right">Замесов</th>')
+    html.append('</tr>')
+
+    day_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    for i in range(7):
+        d = start + timedelta(days=i)
+        cnt = daily.get(str(d), 0)
+        html.append('<tr>')
+        html.append(f'<td align="left">{day_names[i]}</td>')
+        html.append(f'<td align="right">{cnt}</td>')
         html.append('</tr>')
 
     html.append('</table>')
@@ -1077,7 +1108,7 @@ def build_rich_table(details: list[dict]) -> str:
 
 
 async def stats_day(user_id: int) -> str:
-    """Возвращает HTML-представление сводки за день (без Rich-обёртки)."""
+    """Дневная сводка: две таблицы и короткие итоги."""
     today = datetime.now(TZ).date()
     d_str = str(today)
     details = await _day_details(user_id, d_str)
@@ -1086,7 +1117,6 @@ async def stats_day(user_id: int) -> str:
                 f"Пока нет ни одного замеса за сегодня.")
     total = sum(r["quantity"] for r in details)
     total_weight = sum((r["weight_g"] or 0) for r in details)
-    first, last = await _day_times(user_id, d_str)
 
     table_html = build_rich_table(details)
 
@@ -1094,14 +1124,14 @@ async def stats_day(user_id: int) -> str:
              table_html]
 
     by_eq = await _by_equipment(user_id, "date = ?", (d_str,))
-    lines += _equipment_block(by_eq)
-    lines += ["", "───────────────", f"📦 Всего: <b>{format_mixes(total)}</b>"]
+    eq_table_html = build_equipment_rich_table(by_eq)
+    if eq_table_html:
+        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
+
+    lines += ["", f"📦 Всего: <b>{format_mixes(total)}</b>"]
     if total_weight:
         lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
-    if first:
-        lines.append(f"⏱ Первый: {first}")
-    if last:
-        lines.append(f"⏱ Последний: {last}")
+
     yesterday = str(today - timedelta(days=1))
     y = await _total(user_id, "date = ?", (yesterday,))
     if y["qty"] > 0:
@@ -1128,29 +1158,35 @@ async def stats_week(user_id: int) -> str:
     total_weight = sum(r["total_weight_g"] for r in by_product)
     max_val = by_product[0]["total"]
     medals = ["🥇", "🥈", "🥉"]
+
     lines = [f"📆 <b>НЕДЕЛЯ {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b>", ""]
+
+    # ТОП продуктов с эмодзи и прогресс-барами
+    lines.append("🏆 <b>ТОП продуктов:</b>")
     for i, r in enumerate(by_product):
         medal = medals[i] if i < 3 else "▫️"
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
         lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — <b>{r['total']}</b>{w}\n"
                      f"   <code>{bar(r['total'], max_val, 10)}</code>")
+
+    # Таблица по дням недели
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             "SELECT date, SUM(quantity) FROM mixes WHERE user_id=? AND date BETWEEN ? AND ? GROUP BY date",
             (user_id, str(start), str(end)))
         daily = {r[0]: r[1] for r in await cur.fetchall()}
-    day_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-    max_day = max(daily.values()) if daily else 0
-    lines += ["", "📊 По дням:"]
-    for i in range(7):
-        d = start + timedelta(days=i)
-        cnt = daily.get(str(d), 0)
-        b = bar(cnt, max_day, 8) if max_day else "░" * 8
-        lines.append(f"{day_names[i]} <code>{b}</code> {cnt}")
+
+    lines += ["", "📊 <b>По дням:</b>", build_week_days_table(daily, start)]
+
+    # Таблица по оборудованию
     by_eq = await _by_equipment(
         user_id, "m.date BETWEEN ? AND ?", (str(start), str(end)))
-    lines += _equipment_block(by_eq)
-    lines += ["", "───────────────", f"📦 Всего: <b>{format_mixes(total)}</b>"]
+    eq_table_html = build_equipment_rich_table(by_eq)
+    if eq_table_html:
+        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
+
+    # Итоги
+    lines += ["", f"📦 Всего: <b>{format_mixes(total)}</b>"]
     if total_weight:
         lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
     lines.append(f"📊 В среднем: {total/7:.1f}/день")
@@ -1191,7 +1227,9 @@ async def stats_month(user_id: int) -> str:
         lines.append(f"{medals[i]} {r['emoji']} {r['canonical_name']} — {r['total']}{w}")
     by_eq = await _by_equipment(
         user_id, "strftime('%Y-%m', m.date) = ?", (prefix,))
-    lines += _equipment_block(by_eq)
+    eq_table_html = build_equipment_rich_table(by_eq)
+    if eq_table_html:
+        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
     return "\n".join(lines)
 
 
@@ -1215,7 +1253,9 @@ async def stats_all(user_id: int) -> str:
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
         lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — {r['total']}{w}")
     by_eq = await _by_equipment(user_id, "1=1", ())
-    lines += _equipment_block(by_eq)
+    eq_table_html = build_equipment_rich_table(by_eq)
+    if eq_table_html:
+        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
     return "\n".join(lines)
 
 
@@ -1371,7 +1411,7 @@ async def resolve_products(text: str) -> list[dict]:
 
 
 # ================================================================ #
-#  ЦЕПОЧКА ВВОДА: ПРОДУКТ → КОЛИЧЕСТВО → ОБОРУДОВАНИЕ → БРЕНД → ВЕС
+#  ЦЕПОЧКА ВВОДА
 # ================================================================ #
 async def ask_equipment(message: Message, state: FSMContext,
                         product: dict, qty: int):
@@ -2208,7 +2248,6 @@ async def cb_undo(call: CallbackQuery):
 @router.callback_query(F.data == "report_now")
 async def cb_report_now(call: CallbackQuery):
     await call.message.delete()
-    # Отправляем как Rich Message
     text_html = await stats_day(call.from_user.id)
     await call.message.answer_rich(InputRichMessage(html=text_html))
     await call.answer()
@@ -2241,7 +2280,6 @@ async def cb_empty_add(call: CallbackQuery):
 async def cb_stats(call: CallbackQuery):
     period = call.data.split(":")[1]
     text_html = await build_stats(call.from_user.id, period)
-    # Пытаемся отправить как Rich Message, если контент содержит таблицу
     if "<table" in text_html:
         await call.message.answer_rich(InputRichMessage(html=text_html))
         await call.message.delete()
@@ -2555,11 +2593,9 @@ async def job_daily_report(bot: Bot):
 
 
 async def job_weekly_report(bot: Bot):
-    """Автоматическая недельная сводка по пятницам в 17:00."""
     text = await stats_week(ADMIN_ID)
     if "замесов ещё нет" in text:
         return
-    # Если в тексте есть таблица (Rich), отправляем как Rich Message
     if "<table" in text:
         await bot.send_rich_message(ADMIN_ID, InputRichMessage(html=text))
     else:

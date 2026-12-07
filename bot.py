@@ -1,28 +1,34 @@
 """
 bot.py — вся логика бота: база, эмодзи, клавиатуры, статистика,
-обработчики, планировщик.
+гиф-графики, обработчики, планировщик.
 Точка входа — main.py.
 """
 
+import io
 import os
 import re
 from pathlib import Path
 from datetime import date, datetime, timedelta
 
 import aiosqlite
-from aiogram import Router, F, Bot
+from aiogram import Router, F, Bot, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    Message, CallbackQuery,
+    Message, CallbackQuery, TelegramObject,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
-    InputRichMessage,
+    InputRichMessage, BufferedInputFile,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from PIL import Image
 import pytz
 
 from emoji_index import emoji_index
@@ -31,13 +37,29 @@ from emoji_index import emoji_index
 #  КОНСТАНТЫ
 # ================================================================ #
 ADMIN_ID = 1012040843
-DB_PATH = os.getenv("BOT_DB_PATH", "/app/data/bot.db")
+DB_PATH = os.getenv("BOT_DB_PATH", "/app/bot.db")
 MAX_QUANTITY = 20
 TZ = pytz.timezone("Asia/Yekaterinburg")
 
 MENU_BUTTONS = {"↩️ Отменить", "📊 Статистика", "🛠 Админка"}
 
 router = Router()
+
+
+class AdminOnlyMiddleware(BaseMiddleware):
+    """Разрешает работу с ботом только администратору."""
+
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = getattr(event, "from_user", None)
+        if not user or user.id != ADMIN_ID:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Нет доступа.", show_alert=False)
+            return None
+        return await handler(event, data)
+
+
+router.message.middleware(AdminOnlyMiddleware())
+router.callback_query.middleware(AdminOnlyMiddleware())
 
 
 # ================================================================ #
@@ -95,16 +117,18 @@ async def init_db() -> None:
             status   TEXT NOT NULL DEFAULT 'pending'
         );
         CREATE TABLE IF NOT EXISTS day_flags (
-            user_id     INTEGER NOT NULL,
-            date        TEXT NOT NULL,
-            asked_12    INTEGER DEFAULT 0,
-            asked_16    INTEGER DEFAULT 0,
-            report_sent INTEGER DEFAULT 0,
+            user_id        INTEGER NOT NULL,
+            date           TEXT NOT NULL,
+            asked_12       INTEGER DEFAULT 0,
+            asked_16       INTEGER DEFAULT 0,
+            report_sent    INTEGER DEFAULT 0,
+            no_mixes_today INTEGER DEFAULT 0,
             PRIMARY KEY (user_id, date)
         );
         CREATE INDEX IF NOT EXISTS idx_mixes_user_date ON mixes(user_id, date);
         """)
         await _ensure_column(db, "mixes", "weight_g", "INTEGER")
+        await _ensure_column(db, "day_flags", "no_mixes_today", "INTEGER DEFAULT 0")
         await db.commit()
 
 
@@ -392,7 +416,8 @@ async def get_day_flags(user_id: int) -> dict:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT asked_12, asked_16, report_sent FROM day_flags WHERE user_id=? AND date=?",
+            "SELECT asked_12, asked_16, report_sent, no_mixes_today "
+            "FROM day_flags WHERE user_id=? AND date=?",
             (user_id, today))
         row = await cur.fetchone()
         if row:
@@ -400,11 +425,11 @@ async def get_day_flags(user_id: int) -> dict:
         await db.execute("INSERT INTO day_flags (user_id, date) VALUES (?, ?)",
                          (user_id, today))
         await db.commit()
-        return {"asked_12": 0, "asked_16": 0, "report_sent": 0}
+        return {"asked_12": 0, "asked_16": 0, "report_sent": 0, "no_mixes_today": 0}
 
 
 async def set_day_flag(user_id: int, flag: str) -> None:
-    if flag not in ("asked_12", "asked_16", "report_sent"):
+    if flag not in ("asked_12", "asked_16", "report_sent", "no_mixes_today"):
         raise ValueError("Неизвестный флаг")
     today = datetime.now(TZ).date().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
@@ -804,6 +829,7 @@ def daily_report_keyboard() -> InlineKeyboardMarkup:
 
 def empty_day_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.button(text="🚫 Замесов сегодня не будет", callback_data="no_mixes_today")
     kb.button(text="✅ Всё ок, пока не начал", callback_data="empty_ok")
     kb.button(text="➕ Добавлю замес", callback_data="empty_add")
     kb.adjust(1)
@@ -905,7 +931,7 @@ def cancel_keyboard() -> InlineKeyboardMarkup:
 
 
 # ================================================================ #
-#  СТАТИСТИКА
+#  СТАТИСТИКА И GIF-ГРАФИКИ
 # ================================================================ #
 MONTHS_RU_NOM = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
                  "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
@@ -990,19 +1016,6 @@ async def _total(user_id: int, where: str, params: tuple) -> dict:
         return {"qty": row[0] or 0, "weight_g": row[1] or 0}
 
 
-async def _day_times(user_id: int, d: str) -> tuple:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT MIN(created_at), MAX(created_at) FROM mixes WHERE user_id=? AND date=?",
-            (user_id, d))
-        row = await cur.fetchone()
-        if not row or not row[0]:
-            return None, None
-        first = row[0].split(" ")[1][:5] if " " in str(row[0]) else None
-        last = row[1].split(" ")[1][:5] if row[1] and " " in str(row[1]) else None
-        return first, last
-
-
 async def _active_days(user_id: int) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
@@ -1028,12 +1041,172 @@ async def _day_details(user_id: int, d: str) -> list[dict]:
         return [dict(r) for r in await cur.fetchall()]
 
 
+async def _get_daily_series_from_start(user_id: int) -> list[tuple[date, int]]:
+    """Возвращает непрерывный ряд (дата, кол-во замесов) от первой записи в БД до сегодня."""
+    today = datetime.now(TZ).date()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT date, SUM(quantity) FROM mixes WHERE user_id=? GROUP BY date ORDER BY date ASC",
+            (user_id,))
+        raw_map = {date.fromisoformat(r[0]): int(r[1] or 0) for r in await cur.fetchall()}
+
+    if not raw_map:
+        return []
+
+    start_d = min(raw_map.keys())
+    end_d = max(today, max(raw_map.keys()))
+    series: list[tuple[date, int]] = []
+    cur_d = start_d
+    while cur_d <= end_d:
+        series.append((cur_d, raw_map.get(cur_d, 0)))
+        cur_d += timedelta(days=1)
+    return series
+
+
+def _render_gif_bytes(series: list[tuple[date, int]]) -> bytes | None:
+    """Рендерит анимированный GIF по серии (дата, замесов за день)."""
+    if not series:
+        return None
+
+    dates = [d for d, _ in series]
+    daily_vals = [v for _, v in series]
+    cum_vals: list[int] = []
+    running = 0
+    for v in daily_vals:
+        running += v
+        cum_vals.append(running)
+
+    max_cum = max(cum_vals) if cum_vals else 1
+    max_cum = max(max_cum, 1)
+    max_daily = max(daily_vals) if daily_vals else 1
+    max_daily = max(max_daily, 1)
+
+    # Ограничиваем число кадров, если история очень длинная (берём каждый N-й день + последний)
+    total_points = len(dates)
+    step = max(1, total_points // 45)
+    frame_indices = list(range(0, total_points, step))
+    if frame_indices[-1] != total_points - 1:
+        frame_indices.append(total_points - 1)
+
+    bg_color = "#0f172a"
+    panel_color = "#1e293b"
+    line_color = "#38bdf8"
+    fill_color = "#38bdf8"
+    bar_color = "#22c55e"
+    text_color = "#f8fafc"
+    muted_color = "#94a3b8"
+    grid_color = "#334155"
+
+    pil_frames: list[Image.Image] = []
+    durations: list[int] = []
+
+    for idx_pos, end_idx in enumerate(frame_indices):
+        sub_dates = dates[:end_idx + 1]
+        sub_cum = cum_vals[:end_idx + 1]
+        sub_daily = daily_vals[:end_idx + 1]
+
+        fig, (ax1, ax2) = plt.subplots(
+            2, 1, figsize=(8.0, 5.2), dpi=110, sharex=True,
+            gridspec_kw={"height_ratios": [1.35, 1.0], "hspace": 0.28}
+        )
+        fig.patch.set_facecolor(bg_color)
+        for ax in (ax1, ax2):
+            ax.set_facecolor(panel_color)
+            ax.tick_params(colors=muted_color, labelsize=8.5)
+            ax.grid(True, linestyle="--", linewidth=0.6, color=grid_color, alpha=0.7)
+            for spine in ax.spines.values():
+                spine.set_color(grid_color)
+
+        # Верхний график: накопительный итог от начала БД
+        ax1.plot(sub_dates, sub_cum, color=line_color, linewidth=2.4, marker="o",
+                 markersize=4 if len(sub_dates) <= 20 else 2)
+        ax1.fill_between(sub_dates, sub_cum, color=fill_color, alpha=0.18)
+        ax1.set_xlim(dates[0], dates[-1])
+        ax1.set_ylim(0, max_cum * 1.12)
+        ax1.set_ylabel("Всего", color=text_color, fontsize=9)
+        ax1.set_title(
+            f"Динамика замесов с {human_date(dates[0])}  ·  Итого: {sub_cum[-1]}",
+            color=text_color, fontsize=11, fontweight="bold", loc="left", pad=10
+        )
+
+        # Нижний график: замесы по дням
+        bar_width = 0.65
+        ax2.bar(sub_dates, sub_daily, width=bar_width, color=bar_color, alpha=0.88)
+        ax2.set_ylim(0, max_daily * 1.2)
+        ax2.set_ylabel("За день", color=text_color, fontsize=9)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
+        fig.autofmt_xdate(rotation=25, ha="right")
+
+        # Подпись текущей даты кадра в правом верхнем углу
+        ax1.text(
+            0.99, 0.92, f"Дата: {human_date(sub_dates[-1])}",
+            transform=ax1.transAxes, ha="right", va="top",
+            color=text_color, fontsize=8.5,
+            bbox=dict(boxstyle="round,pad=0.3", facecolor=bg_color, edgecolor=grid_color, alpha=0.9)
+        )
+
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
+        plt.close(fig)
+        buf.seek(0)
+        im = Image.open(buf).convert("RGBA")
+        pil_frames.append(im)
+
+        is_last = (idx_pos == len(frame_indices) - 1)
+        durations.append(1200 if is_last else 220)
+
+    if not pil_frames:
+        return None
+
+    out = io.BytesIO()
+    first = pil_frames[0].convert("P", palette=Image.ADAPTIVE)
+    rest = [f.convert("P", palette=Image.ADAPTIVE) for f in pil_frames[1:]]
+    first.save(
+        out,
+        format="GIF",
+        save_all=True,
+        append_images=rest,
+        duration=durations,
+        loop=0,
+        optimize=False,
+    )
+    return out.getvalue()
+
+
+async def build_history_gif(user_id: int) -> BufferedInputFile | None:
+    series = await _get_daily_series_from_start(user_id)
+    if not series:
+        return None
+    gif_bytes = _render_gif_bytes(series)
+    if not gif_bytes:
+        return None
+    today_str = datetime.now(TZ).date().isoformat()
+    return BufferedInputFile(gif_bytes, filename=f"mixes_history_{today_str}.gif")
+
+
+async def send_report_with_gif(bot: Bot, chat_id: int, user_id: int, html_text: str) -> None:
+    """Отправляет текстовый/табличный отчёт и следом GIF с графиком от начала БД."""
+    if "<table" in html_text:
+        await bot.send_rich_message(chat_id, InputRichMessage(html=html_text))
+    else:
+        await bot.send_message(chat_id, html_text, parse_mode="HTML")
+
+    gif = await build_history_gif(user_id)
+    if gif:
+        await bot.send_animation(
+            chat_id,
+            animation=gif,
+            caption="🎞 График замесов от начала базы до сегодняшнего дня"
+        )
+
+
 def build_rich_table(details: list[dict]) -> str:
-    """Первая таблица — замесы. Эмодзи перед наименованием. Без времени."""
+    """Первая таблица — замесы (Бренд | Наименование | Оборудование | Вес)."""
     html = ['<table bordered striped compact>']
     html.append('<tr>')
     html.append('<th align="left">Бренд</th>')
     html.append('<th align="left">Наименование</th>')
+    html.append('<th align="left">Оборудование</th>')
     html.append('<th align="right">Вес</th>')
     html.append('</tr>')
 
@@ -1043,14 +1216,17 @@ def build_rich_table(details: list[dict]) -> str:
         name = f"{emoji} {r['canonical_name']}".strip()
         if r["quantity"] > 1:
             name = f"{name} ×{r['quantity']}"
+        eq_name = r.get("equipment_name") or "—"
         weight = format_weight(r["weight_g"]) if r["weight_g"] else "—"
 
         brand = brand.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        eq_name = eq_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         html.append('<tr>')
         html.append(f'<td align="left">{brand}</td>')
         html.append(f'<td align="left">{name}</td>')
+        html.append(f'<td align="left">{eq_name}</td>')
         html.append(f'<td align="right">{weight}</td>')
         html.append('</tr>')
 
@@ -1059,20 +1235,20 @@ def build_rich_table(details: list[dict]) -> str:
 
 
 def build_equipment_rich_table(by_eq: list[dict]) -> str:
-    """Вторая таблица — по оборудованию."""
+    """Вторая таблица — по оборудованию (Оборудование | Количество | Вес)."""
     if not by_eq:
         return ""
     html = ['<table bordered striped compact>']
     html.append('<tr>')
     html.append('<th align="left">Оборудование</th>')
-    html.append('<th align="right">Количество</th>')
-    html.append('<th align="right">Вес</th>')
+    html.append('<th align="right">Замесов</th>')
+    html.append('<th align="right">Общий вес</th>')
     html.append('</tr>')
 
     for r in by_eq:
         name = r["equipment_name"]
         weight = format_weight(r["total_weight_g"]) if r["total_weight_g"] else "—"
-        mixes = format_mixes(r["total_qty"])
+        mixes = str(r["total_qty"])
 
         name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -1087,7 +1263,6 @@ def build_equipment_rich_table(by_eq: list[dict]) -> str:
 
 
 def build_week_days_table(daily: dict, start: date) -> str:
-    """Таблица по дням недели: День недели | Количество замесов."""
     html = ['<table bordered striped compact>']
     html.append('<tr>')
     html.append('<th align="left">День</th>')
@@ -1108,41 +1283,40 @@ def build_week_days_table(daily: dict, start: date) -> str:
 
 
 async def stats_day(user_id: int) -> str:
-    """Дневная сводка: две таблицы и короткие итоги."""
     today = datetime.now(TZ).date()
     d_str = str(today)
     details = await _day_details(user_id, d_str)
     if not details:
-        return (f"📅 <b>{human_date(today)}</b> ({WEEKDAYS_RU[today.weekday()]})\n\n"
-                f"Пока нет ни одного замеса за сегодня.")
+        return (f"<p><b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b></p>"
+                f"<p>Пока нет ни одного замеса за сегодня.</p>")
+
     total = sum(r["quantity"] for r in details)
     total_weight = sum((r["weight_g"] or 0) for r in details)
 
-    table_html = build_rich_table(details)
-
-    lines = [f"📅 <b>{human_date(today)}</b> ({WEEKDAYS_RU[today.weekday()]})", "",
-             table_html]
+    lines = [f"<p><b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b></p>"]
+    lines.append(build_rich_table(details))
 
     by_eq = await _by_equipment(user_id, "date = ?", (d_str,))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
+        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append(eq_table_html)
 
-    lines += ["", f"📦 Всего: <b>{format_mixes(total)}</b>"]
+    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
     if total_weight:
-        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
+        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
 
     yesterday = str(today - timedelta(days=1))
     y = await _total(user_id, "date = ?", (yesterday,))
     if y["qty"] > 0:
         diff = total - y["qty"]
         if diff > 0:
-            lines.append(f"📈 К вчера: +{diff}")
+            lines.append(f"<p>📈 К вчера: +{diff}</p>")
         elif diff < 0:
-            lines.append(f"📉 К вчера: {diff}")
+            lines.append(f"<p>📉 К вчера: {diff}</p>")
         else:
-            lines.append("➖ К вчера: без изменений")
-    return "\n".join(lines)
+            lines.append("<p>➖ К вчера: без изменений</p>")
+    return "".join(lines)
 
 
 async def stats_week(user_id: int) -> str:
@@ -1152,45 +1326,45 @@ async def stats_week(user_id: int) -> str:
     by_product = await _by_product(
         user_id, "m.date BETWEEN ? AND ?", (str(start), str(end)))
     if not by_product:
-        return (f"📆 <b>Неделя {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b>\n\n"
-                f"За эту неделю замесов ещё нет.")
+        return (f"<p><b>📆 Неделя {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b></p>"
+                f"<p>За эту неделю замесов ещё нет.</p>")
+
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
     max_val = by_product[0]["total"]
     medals = ["🥇", "🥈", "🥉"]
 
-    lines = [f"📆 <b>НЕДЕЛЯ {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b>", ""]
+    lines = [f"<p><b>📆 НЕДЕЛЯ {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b></p>"]
 
-    # ТОП продуктов с эмодзи и прогресс-барами
-    lines.append("🏆 <b>ТОП продуктов:</b>")
+    lines.append("<p><b>🏆 ТОП продуктов:</b></p>")
     for i, r in enumerate(by_product):
         medal = medals[i] if i < 3 else "▫️"
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — <b>{r['total']}</b>{w}\n"
-                     f"   <code>{bar(r['total'], max_val, 10)}</code>")
+        lines.append(f"<p>{medal} {r['emoji']} {r['canonical_name']} — <b>{r['total']}</b>{w}</p>")
+        lines.append(f"<p><code>{bar(r['total'], max_val, 10)}</code></p>")
 
-    # Таблица по дням недели
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             "SELECT date, SUM(quantity) FROM mixes WHERE user_id=? AND date BETWEEN ? AND ? GROUP BY date",
             (user_id, str(start), str(end)))
         daily = {r[0]: r[1] for r in await cur.fetchall()}
 
-    lines += ["", "📊 <b>По дням:</b>", build_week_days_table(daily, start)]
+    lines.append("<p><b>📊 По дням:</b></p>")
+    lines.append(build_week_days_table(daily, start))
 
-    # Таблица по оборудованию
     by_eq = await _by_equipment(
         user_id, "m.date BETWEEN ? AND ?", (str(start), str(end)))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
+        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append(eq_table_html)
 
-    # Итоги
-    lines += ["", f"📦 Всего: <b>{format_mixes(total)}</b>"]
+    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
     if total_weight:
-        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
-    lines.append(f"📊 В среднем: {total/7:.1f}/день")
-    return "\n".join(lines)
+        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
+    lines.append(f"<p>📊 В среднем: {total/7:.1f}/день</p>")
+
+    return "".join(lines)
 
 
 async def stats_month(user_id: int) -> str:
@@ -1198,8 +1372,9 @@ async def stats_month(user_id: int) -> str:
     prefix = today.strftime("%Y-%m")
     by_product = await _by_product(user_id, "strftime('%Y-%m', m.date) = ?", (prefix,))
     if not by_product:
-        return (f"🗓 <b>{MONTHS_RU_NOM[today.month-1]} {today.year}</b>\n\n"
-                f"В этом месяце замесов пока нет.")
+        return (f"<p><b>🗓 {MONTHS_RU_NOM[today.month-1]} {today.year}</b></p>"
+                f"<p>В этом месяце замесов пока нет.</p>")
+
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1212,51 +1387,65 @@ async def stats_month(user_id: int) -> str:
     days_in_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
     days_passed = min(today, days_in_month).day
     medals = ["🥇", "🥈", "🥉"]
-    lines = [f"🗓 <b>{MONTHS_RU_NOM[today.month-1].upper()} {today.year}</b>", "",
-             f"📦 Всего: <b>{format_mixes(total)}</b>"]
+
+    lines = [f"<p><b>🗓 {MONTHS_RU_NOM[today.month-1].upper()} {today.year}</b></p>"]
+
+    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
     if total_weight:
-        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
-    lines.append(f"📊 В среднем: {total/days_passed:.1f}/день")
+        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
+    lines.append(f"<p>📊 В среднем: {total/days_passed:.1f}/день</p>")
+
     if best_day:
-        lines.append(f"🔥 Лучший день: {human_date(date.fromisoformat(best_day[0]))} — {best_day[1]}")
+        lines.append(f"<p>🔥 Лучший день: {human_date(date.fromisoformat(best_day[0]))} — {best_day[1]}</p>")
     if worst_day and len(daily) > 1:
-        lines.append(f"📉 Слабый день: {human_date(date.fromisoformat(worst_day[0]))} — {worst_day[1]}")
-    lines += ["", "ТОП-3:"]
+        lines.append(f"<p>📉 Слабый день: {human_date(date.fromisoformat(worst_day[0]))} — {worst_day[1]}</p>")
+
+    lines.append("<p><b>ТОП-3:</b></p>")
     for i, r in enumerate(by_product[:3]):
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"{medals[i]} {r['emoji']} {r['canonical_name']} — {r['total']}{w}")
+        lines.append(f"<p>{medals[i]} {r['emoji']} {r['canonical_name']} — {r['total']}{w}</p>")
+
     by_eq = await _by_equipment(
         user_id, "strftime('%Y-%m', m.date) = ?", (prefix,))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
-    return "\n".join(lines)
+        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append(eq_table_html)
+
+    return "".join(lines)
 
 
 async def stats_all(user_id: int) -> str:
     by_product = await _by_product(user_id, "1=1", ())
     if not by_product:
-        return "📈 Пока нет ни одного замеса за всё время."
+        return "<p>📈 Пока нет ни одного замеса за всё время.</p>"
+
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
     active_days = await _active_days(user_id)
     avg = total / active_days if active_days else 0
     medals = ["🥇", "🥈", "🥉"]
-    lines = ["📈 <b>ВСЁ ВРЕМЯ</b>", "",
-             f"📦 Всего: <b>{format_mixes(total)}</b>"]
+
+    lines = ["<p><b>📈 ВСЁ ВРЕМЯ</b></p>"]
+    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
     if total_weight:
-        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>")
-    lines += [f"📅 Дней с замесами: {active_days}",
-              f"📊 В среднем: {avg:.1f}/день", "", "ТОП продуктов:"]
+        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
+    lines.append(f"<p>📅 Дней с замесами: {active_days}</p>")
+    lines.append(f"<p>📊 В среднем: {avg:.1f}/день</p>")
+
+    lines.append("<p><b>ТОП продуктов:</b></p>")
     for i, r in enumerate(by_product[:5]):
         medal = medals[i] if i < 3 else "▫️"
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — {r['total']}{w}")
+        lines.append(f"<p>{medal} {r['emoji']} {r['canonical_name']} — {r['total']}{w}</p>")
+
     by_eq = await _by_equipment(user_id, "1=1", ())
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines += ["", "🔧 <b>По оборудованию:</b>", eq_table_html]
-    return "\n".join(lines)
+        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append(eq_table_html)
+
+    return "".join(lines)
 
 
 async def build_stats(user_id: int, period: str) -> str:
@@ -1561,9 +1750,6 @@ async def cmd_edit_mix(message: Message):
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("Нет доступа.")
-        return
     await message.answer("🛠 Админ-панель:", reply_markup=admin_main_keyboard())
 
 
@@ -1579,9 +1765,6 @@ async def btn_stats(message: Message):
 
 @router.message(F.text == "🛠 Админка")
 async def btn_admin(message: Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("Нет доступа.")
-        return
     await message.answer("🛠 Админ-панель:", reply_markup=admin_main_keyboard())
 
 
@@ -2249,7 +2432,7 @@ async def cb_undo(call: CallbackQuery):
 async def cb_report_now(call: CallbackQuery):
     await call.message.delete()
     text_html = await stats_day(call.from_user.id)
-    await call.message.answer_rich(InputRichMessage(html=text_html))
+    await send_report_with_gif(call.bot, call.message.chat.id, call.from_user.id, text_html)
     await call.answer()
 
 
@@ -2258,6 +2441,13 @@ async def cb_report_snooze(call: CallbackQuery):
     minutes = int(call.data.split(":")[1])
     await create_reminder(call.from_user.id, minutes)
     await call.message.edit_text(f"⏰ Напомню через {minutes} мин.")
+    await call.answer()
+
+
+@router.callback_query(F.data == "no_mixes_today")
+async def cb_no_mixes_today(call: CallbackQuery):
+    await set_day_flag(call.from_user.id, "no_mixes_today")
+    await call.message.edit_text("🚫 Замесов сегодня не будет — понял, больше не потревожу сегодня.")
     await call.answer()
 
 
@@ -2286,6 +2476,13 @@ async def cb_stats(call: CallbackQuery):
     else:
         await call.message.edit_text(text_html, parse_mode="HTML",
                                      reply_markup=stats_back_keyboard())
+    if period in ("week", "month", "all"):
+        gif = await build_history_gif(call.from_user.id)
+        if gif:
+            await call.message.answer_animation(
+                animation=gif,
+                caption="🎞 График замесов от начала базы до сегодняшнего дня"
+            )
     await call.answer()
 
 
@@ -2565,7 +2762,7 @@ scheduler = AsyncIOScheduler(timezone=TZ)
 
 async def job_ask_empty(bot: Bot, hour_flag: str):
     flags = await get_day_flags(ADMIN_ID)
-    if flags.get(hour_flag):
+    if flags.get("no_mixes_today") or flags.get(hour_flag):
         return
     total = await count_today(ADMIN_ID)
     if total == 0:
@@ -2578,7 +2775,7 @@ async def job_ask_empty(bot: Bot, hour_flag: str):
 
 async def job_daily_report(bot: Bot):
     flags = await get_day_flags(ADMIN_ID)
-    if flags.get("report_sent"):
+    if flags.get("no_mixes_today") or flags.get("report_sent"):
         return
     total = await count_today(ADMIN_ID)
     if total == 0:
@@ -2596,20 +2793,14 @@ async def job_weekly_report(bot: Bot):
     text = await stats_week(ADMIN_ID)
     if "замесов ещё нет" in text:
         return
-    if "<table" in text:
-        await bot.send_rich_message(ADMIN_ID, InputRichMessage(html=text))
-    else:
-        await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+    await send_report_with_gif(bot, ADMIN_ID, ADMIN_ID, text)
 
 
 async def job_check_reminders(bot: Bot):
     due = await get_due_reminders()
     for r in due:
         text = await stats_day(r["user_id"])
-        if "<table" in text:
-            await bot.send_rich_message(r["user_id"], InputRichMessage(html=text))
-        else:
-            await bot.send_message(r["user_id"], text, parse_mode="HTML")
+        await send_report_with_gif(bot, r["user_id"], r["user_id"], text)
         await mark_reminder_sent(r["id"])
 
 

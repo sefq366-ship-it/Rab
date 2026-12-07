@@ -1,6 +1,6 @@
 """
 bot.py — вся логика бота: база, эмодзи, клавиатуры, статистика,
-гиф-графики, обработчики, планировщик.
+гиф-графики, обработчики, планировщик и HTTP API для Mini App.
 Точка входа — main.py.
 """
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from datetime import date, datetime, timedelta
 
 import aiosqlite
+from aiohttp import web
 from aiogram import Router, F, Bot, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -19,7 +20,7 @@ from aiogram.types import (
     Message, CallbackQuery, TelegramObject,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton,
-    InputRichMessage, BufferedInputFile,
+    InputRichMessage, BufferedInputFile, WebAppInfo,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -41,7 +42,11 @@ DB_PATH = os.getenv("BOT_DB_PATH", "/app/bot.db")
 MAX_QUANTITY = 20
 TZ = pytz.timezone("Asia/Yekaterinburg")
 
-MENU_BUTTONS = {"↩️ Отменить", "📊 Статистика", "🛠 Админка"}
+MINI_APP_URL = os.getenv("MINI_APP_URL", "https://sefq.sefq366.workers.dev")
+API_HOST = os.getenv("API_HOST", "0.0.0.0")
+API_PORT = int(os.getenv("PORT", os.getenv("API_PORT", "8080")))
+
+MENU_BUTTONS = {"↩️ Отменить", "📊 Статистика", "🛠 Админка", "📱 Пульт цеха"}
 
 router = Router()
 
@@ -60,6 +65,15 @@ class AdminOnlyMiddleware(BaseMiddleware):
 
 router.message.middleware(AdminOnlyMiddleware())
 router.callback_query.middleware(AdminOnlyMiddleware())
+
+
+def strip_p_tags(html_text: str) -> str:
+    """Убирает <p> и </p>, чтобы Telegram HTML parse_mode не падал."""
+    if not html_text:
+        return ""
+    cleaned = re.sub(r"<p\b[^>]*>", "", html_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</p\s*>", "\n", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 # ================================================================ #
@@ -571,11 +585,16 @@ def get_all_category_names() -> list[str]:
 # ================================================================ #
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[
-            KeyboardButton(text="↩️ Отменить"),
-            KeyboardButton(text="📊 Статистика"),
-            KeyboardButton(text="🛠 Админка"),
-        ]],
+        keyboard=[
+            [
+                KeyboardButton(text="↩️ Отменить"),
+                KeyboardButton(text="📊 Статистика"),
+                KeyboardButton(text="🛠 Админка"),
+            ],
+            [
+                KeyboardButton(text="📱 Пульт цеха", web_app=WebAppInfo(url=MINI_APP_URL)),
+            ],
+        ],
         resize_keyboard=True,
         persistent=True,
     )
@@ -724,6 +743,7 @@ def after_mix_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="✏️ Редактировать замес", callback_data="edit_mix_start")
     kb.button(text="↩️ Отменить последний", callback_data="undo_start")
+    kb.button(text="📱 Открыть Пульт цеха", web_app=WebAppInfo(url=MINI_APP_URL))
     kb.adjust(1)
     return kb.as_markup()
 
@@ -838,12 +858,13 @@ def empty_day_keyboard() -> InlineKeyboardMarkup:
 
 def admin_main_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.button(text="📱 Пульт цеха", web_app=WebAppInfo(url=MINI_APP_URL))
     kb.button(text="📦 Продукты", callback_data="admin_products")
     kb.button(text="🔧 Оборудование", callback_data="admin_equipment")
     kb.button(text="🏷 Бренды", callback_data="admin_brands")
     kb.button(text="📊 Статистика", callback_data="admin_stats")
     kb.button(text="🔙 Закрыть", callback_data="admin_close")
-    kb.adjust(2, 2, 1)
+    kb.adjust(1, 2, 2, 1)
     return kb.as_markup()
 
 
@@ -911,8 +932,9 @@ def stats_period_keyboard() -> InlineKeyboardMarkup:
     kb.button(text="📆 Неделя", callback_data="stats:week")
     kb.button(text="🗓 Месяц", callback_data="stats:month")
     kb.button(text="📈 Всё время", callback_data="stats:all")
+    kb.button(text="📱 Открыть Пульт цеха", web_app=WebAppInfo(url=MINI_APP_URL))
     kb.button(text="🔙 Назад", callback_data="admin_main")
-    kb.adjust(2, 2, 1)
+    kb.adjust(2, 2, 1, 1)
     return kb.as_markup()
 
 
@@ -1076,12 +1098,9 @@ def _render_gif_bytes(series: list[tuple[date, int]]) -> bytes | None:
         running += v
         cum_vals.append(running)
 
-    max_cum = max(cum_vals) if cum_vals else 1
-    max_cum = max(max_cum, 1)
-    max_daily = max(daily_vals) if daily_vals else 1
-    max_daily = max(max_daily, 1)
+    max_cum = max(max(cum_vals) if cum_vals else 1, 1)
+    max_daily = max(max(daily_vals) if daily_vals else 1, 1)
 
-    # Ограничиваем число кадров, если история очень длинная (берём каждый N-й день + последний)
     total_points = len(dates)
     step = max(1, total_points // 45)
     frame_indices = list(range(0, total_points, step))
@@ -1117,7 +1136,6 @@ def _render_gif_bytes(series: list[tuple[date, int]]) -> bytes | None:
             for spine in ax.spines.values():
                 spine.set_color(grid_color)
 
-        # Верхний график: накопительный итог от начала БД
         ax1.plot(sub_dates, sub_cum, color=line_color, linewidth=2.4, marker="o",
                  markersize=4 if len(sub_dates) <= 20 else 2)
         ax1.fill_between(sub_dates, sub_cum, color=fill_color, alpha=0.18)
@@ -1129,15 +1147,12 @@ def _render_gif_bytes(series: list[tuple[date, int]]) -> bytes | None:
             color=text_color, fontsize=11, fontweight="bold", loc="left", pad=10
         )
 
-        # Нижний график: замесы по дням
-        bar_width = 0.65
-        ax2.bar(sub_dates, sub_daily, width=bar_width, color=bar_color, alpha=0.88)
+        ax2.bar(sub_dates, sub_daily, width=0.65, color=bar_color, alpha=0.88)
         ax2.set_ylim(0, max_daily * 1.2)
         ax2.set_ylabel("За день", color=text_color, fontsize=9)
         ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
         fig.autofmt_xdate(rotation=25, ha="right")
 
-        # Подпись текущей даты кадра в правом верхнем углу
         ax1.text(
             0.99, 0.92, f"Дата: {human_date(sub_dates[-1])}",
             transform=ax1.transAxes, ha="right", va="top",
@@ -1186,10 +1201,11 @@ async def build_history_gif(user_id: int) -> BufferedInputFile | None:
 
 async def send_report_with_gif(bot: Bot, chat_id: int, user_id: int, html_text: str) -> None:
     """Отправляет текстовый/табличный отчёт и следом GIF с графиком от начала БД."""
-    if "<table" in html_text:
-        await bot.send_rich_message(chat_id, InputRichMessage(html=html_text))
+    clean_html = strip_p_tags(html_text)
+    if "<table" in clean_html:
+        await bot.send_rich_message(chat_id, InputRichMessage(html=clean_html))
     else:
-        await bot.send_message(chat_id, html_text, parse_mode="HTML")
+        await bot.send_message(chat_id, clean_html, parse_mode="HTML")
 
     gif = await build_history_gif(user_id)
     if gif:
@@ -1201,7 +1217,6 @@ async def send_report_with_gif(bot: Bot, chat_id: int, user_id: int, html_text: 
 
 
 def build_rich_table(details: list[dict]) -> str:
-    """Первая таблица — замесы (Бренд | Наименование | Оборудование | Вес)."""
     html = ['<table bordered striped compact>']
     html.append('<tr>')
     html.append('<th align="left">Бренд</th>')
@@ -1235,7 +1250,6 @@ def build_rich_table(details: list[dict]) -> str:
 
 
 def build_equipment_rich_table(by_eq: list[dict]) -> str:
-    """Вторая таблица — по оборудованию (Оборудование | Количество | Вес)."""
     if not by_eq:
         return ""
     html = ['<table bordered striped compact>']
@@ -1249,7 +1263,6 @@ def build_equipment_rich_table(by_eq: list[dict]) -> str:
         name = r["equipment_name"]
         weight = format_weight(r["total_weight_g"]) if r["total_weight_g"] else "—"
         mixes = str(r["total_qty"])
-
         name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         html.append('<tr>')
@@ -1287,36 +1300,38 @@ async def stats_day(user_id: int) -> str:
     d_str = str(today)
     details = await _day_details(user_id, d_str)
     if not details:
-        return (f"<p><b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b></p>"
-                f"<p>Пока нет ни одного замеса за сегодня.</p>")
+        return strip_p_tags(
+            f"<b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b>\n"
+            f"Пока нет ни одного замеса за сегодня."
+        )
 
     total = sum(r["quantity"] for r in details)
     total_weight = sum((r["weight_g"] or 0) for r in details)
 
-    lines = [f"<p><b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b></p>"]
+    lines = [f"<b>📅 {human_date(today)} ({WEEKDAYS_RU[today.weekday()]})</b>\n"]
     lines.append(build_rich_table(details))
 
     by_eq = await _by_equipment(user_id, "date = ?", (d_str,))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append("\n<b>🔧 По оборудованию:</b>\n")
         lines.append(eq_table_html)
 
-    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
+    lines.append(f"\n📦 Всего: <b>{format_mixes(total)}</b>\n")
     if total_weight:
-        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
+        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>\n")
 
     yesterday = str(today - timedelta(days=1))
     y = await _total(user_id, "date = ?", (yesterday,))
     if y["qty"] > 0:
         diff = total - y["qty"]
         if diff > 0:
-            lines.append(f"<p>📈 К вчера: +{diff}</p>")
+            lines.append(f"📈 К вчера: +{diff}\n")
         elif diff < 0:
-            lines.append(f"<p>📉 К вчера: {diff}</p>")
+            lines.append(f"📉 К вчера: {diff}\n")
         else:
-            lines.append("<p>➖ К вчера: без изменений</p>")
-    return "".join(lines)
+            lines.append("➖ К вчера: без изменений\n")
+    return strip_p_tags("".join(lines))
 
 
 async def stats_week(user_id: int) -> str:
@@ -1326,22 +1341,23 @@ async def stats_week(user_id: int) -> str:
     by_product = await _by_product(
         user_id, "m.date BETWEEN ? AND ?", (str(start), str(end)))
     if not by_product:
-        return (f"<p><b>📆 Неделя {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b></p>"
-                f"<p>За эту неделю замесов ещё нет.</p>")
+        return strip_p_tags(
+            f"<b>📆 Неделя {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b>\n"
+            f"За эту неделю замесов ещё нет."
+        )
 
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
     max_val = by_product[0]["total"]
     medals = ["🥇", "🥈", "🥉"]
 
-    lines = [f"<p><b>📆 НЕДЕЛЯ {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b></p>"]
-
-    lines.append("<p><b>🏆 ТОП продуктов:</b></p>")
+    lines = [f"<b>📆 НЕДЕЛЯ {start.strftime('%d.%m')}–{end.strftime('%d.%m')}</b>\n"]
+    lines.append("\n<b>🏆 ТОП продуктов:</b>\n")
     for i, r in enumerate(by_product):
         medal = medals[i] if i < 3 else "▫️"
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"<p>{medal} {r['emoji']} {r['canonical_name']} — <b>{r['total']}</b>{w}</p>")
-        lines.append(f"<p><code>{bar(r['total'], max_val, 10)}</code></p>")
+        lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — <b>{r['total']}</b>{w}\n")
+        lines.append(f"<code>{bar(r['total'], max_val, 10)}</code>\n")
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
@@ -1349,22 +1365,22 @@ async def stats_week(user_id: int) -> str:
             (user_id, str(start), str(end)))
         daily = {r[0]: r[1] for r in await cur.fetchall()}
 
-    lines.append("<p><b>📊 По дням:</b></p>")
+    lines.append("\n<b>📊 По дням:</b>\n")
     lines.append(build_week_days_table(daily, start))
 
     by_eq = await _by_equipment(
         user_id, "m.date BETWEEN ? AND ?", (str(start), str(end)))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append("\n<b>🔧 По оборудованию:</b>\n")
         lines.append(eq_table_html)
 
-    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
+    lines.append(f"\n📦 Всего: <b>{format_mixes(total)}</b>\n")
     if total_weight:
-        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
-    lines.append(f"<p>📊 В среднем: {total/7:.1f}/день</p>")
+        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>\n")
+    lines.append(f"📊 В среднем: {total/7:.1f}/день\n")
 
-    return "".join(lines)
+    return strip_p_tags("".join(lines))
 
 
 async def stats_month(user_id: int) -> str:
@@ -1372,8 +1388,10 @@ async def stats_month(user_id: int) -> str:
     prefix = today.strftime("%Y-%m")
     by_product = await _by_product(user_id, "strftime('%Y-%m', m.date) = ?", (prefix,))
     if not by_product:
-        return (f"<p><b>🗓 {MONTHS_RU_NOM[today.month-1]} {today.year}</b></p>"
-                f"<p>В этом месяце замесов пока нет.</p>")
+        return strip_p_tags(
+            f"<b>🗓 {MONTHS_RU_NOM[today.month-1]} {today.year}</b>\n"
+            f"В этом месяце замесов пока нет."
+        )
 
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
@@ -1388,37 +1406,36 @@ async def stats_month(user_id: int) -> str:
     days_passed = min(today, days_in_month).day
     medals = ["🥇", "🥈", "🥉"]
 
-    lines = [f"<p><b>🗓 {MONTHS_RU_NOM[today.month-1].upper()} {today.year}</b></p>"]
-
-    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
+    lines = [f"<b>🗓 {MONTHS_RU_NOM[today.month-1].upper()} {today.year}</b>\n"]
+    lines.append(f"📦 Всего: <b>{format_mixes(total)}</b>\n")
     if total_weight:
-        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
-    lines.append(f"<p>📊 В среднем: {total/days_passed:.1f}/день</p>")
+        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>\n")
+    lines.append(f"📊 В среднем: {total/days_passed:.1f}/день\n")
 
     if best_day:
-        lines.append(f"<p>🔥 Лучший день: {human_date(date.fromisoformat(best_day[0]))} — {best_day[1]}</p>")
+        lines.append(f"🔥 Лучший день: {human_date(date.fromisoformat(best_day[0]))} — {best_day[1]}\n")
     if worst_day and len(daily) > 1:
-        lines.append(f"<p>📉 Слабый день: {human_date(date.fromisoformat(worst_day[0]))} — {worst_day[1]}</p>")
+        lines.append(f"📉 Слабый день: {human_date(date.fromisoformat(worst_day[0]))} — {worst_day[1]}\n")
 
-    lines.append("<p><b>ТОП-3:</b></p>")
+    lines.append("\n<b>ТОП-3:</b>\n")
     for i, r in enumerate(by_product[:3]):
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"<p>{medals[i]} {r['emoji']} {r['canonical_name']} — {r['total']}{w}</p>")
+        lines.append(f"{medals[i]} {r['emoji']} {r['canonical_name']} — {r['total']}{w}\n")
 
     by_eq = await _by_equipment(
         user_id, "strftime('%Y-%m', m.date) = ?", (prefix,))
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append("\n<b>🔧 По оборудованию:</b>\n")
         lines.append(eq_table_html)
 
-    return "".join(lines)
+    return strip_p_tags("".join(lines))
 
 
 async def stats_all(user_id: int) -> str:
     by_product = await _by_product(user_id, "1=1", ())
     if not by_product:
-        return "<p>📈 Пока нет ни одного замеса за всё время.</p>"
+        return strip_p_tags("📈 Пока нет ни одного замеса за всё время.")
 
     total = sum(r["total"] for r in by_product)
     total_weight = sum(r["total_weight_g"] for r in by_product)
@@ -1426,26 +1443,26 @@ async def stats_all(user_id: int) -> str:
     avg = total / active_days if active_days else 0
     medals = ["🥇", "🥈", "🥉"]
 
-    lines = ["<p><b>📈 ВСЁ ВРЕМЯ</b></p>"]
-    lines.append(f"<p>📦 Всего: <b>{format_mixes(total)}</b></p>")
+    lines = ["<b>📈 ВСЁ ВРЕМЯ</b>\n"]
+    lines.append(f"📦 Всего: <b>{format_mixes(total)}</b>\n")
     if total_weight:
-        lines.append(f"<p>⚖️ Общий вес: <b>{format_weight(total_weight)}</b></p>")
-    lines.append(f"<p>📅 Дней с замесами: {active_days}</p>")
-    lines.append(f"<p>📊 В среднем: {avg:.1f}/день</p>")
+        lines.append(f"⚖️ Общий вес: <b>{format_weight(total_weight)}</b>\n")
+    lines.append(f"📅 Дней с замесами: {active_days}\n")
+    lines.append(f"📊 В среднем: {avg:.1f}/день\n")
 
-    lines.append("<p><b>ТОП продуктов:</b></p>")
+    lines.append("\n<b>ТОП продуктов:</b>\n")
     for i, r in enumerate(by_product[:5]):
         medal = medals[i] if i < 3 else "▫️"
         w = f" · {format_weight(r['total_weight_g'])}" if r["total_weight_g"] else ""
-        lines.append(f"<p>{medal} {r['emoji']} {r['canonical_name']} — {r['total']}{w}</p>")
+        lines.append(f"{medal} {r['emoji']} {r['canonical_name']} — {r['total']}{w}\n")
 
     by_eq = await _by_equipment(user_id, "1=1", ())
     eq_table_html = build_equipment_rich_table(by_eq)
     if eq_table_html:
-        lines.append("<p><b>🔧 По оборудованию:</b></p>")
+        lines.append("\n<b>🔧 По оборудованию:</b>\n")
         lines.append(eq_table_html)
 
-    return "".join(lines)
+    return strip_p_tags("".join(lines))
 
 
 async def build_stats(user_id: int, period: str) -> str:
@@ -2469,7 +2486,7 @@ async def cb_empty_add(call: CallbackQuery):
 @router.callback_query(F.data.startswith("stats:"))
 async def cb_stats(call: CallbackQuery):
     period = call.data.split(":")[1]
-    text_html = await build_stats(call.from_user.id, period)
+    text_html = strip_p_tags(await build_stats(call.from_user.id, period))
     if "<table" in text_html:
         await call.message.answer_rich(InputRichMessage(html=text_html))
         await call.message.delete()
@@ -2816,3 +2833,156 @@ def setup_scheduler(bot: Bot):
                       args=[bot])
     scheduler.add_job(job_check_reminders, "interval", minutes=1, args=[bot])
     scheduler.start()
+
+
+# ================================================================ #
+#  HTTP API ДЛЯ MINI APP
+# ================================================================ #
+async def build_miniapp_dashboard(user_id: int = ADMIN_ID) -> dict:
+    today = datetime.now(TZ).date()
+    today_str = today.isoformat()
+    week_start_str = (today - timedelta(days=today.weekday())).isoformat()
+    month_prefix = today.strftime("%Y-%m")
+
+    periods = {
+        "day": {"qty": 0, "weight_g": 0},
+        "week": {"qty": 0, "weight_g": 0},
+        "month": {"qty": 0, "weight_g": 0},
+        "all": {"qty": 0, "weight_g": 0},
+    }
+    eq_by_period: dict[str, dict[str, dict]] = {k: {} for k in periods}
+    daily_totals: dict[str, int] = {}
+    mixes_out: list[dict] = []
+
+    async with aiosqlite.connect(DB_PATH, timeout=30) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("""
+            SELECT m.id, m.quantity, m.weight_g, m.date, m.created_at,
+                   p.canonical_name, p.emoji,
+                   COALESCE(e.name, '— без оборудования') AS equipment_name,
+                   COALESCE(b.name, '— без бренда') AS brand_name
+            FROM mixes m
+            JOIN products p ON p.id = m.product_id
+            LEFT JOIN equipment e ON e.id = m.equipment_id
+            LEFT JOIN brands b ON b.id = m.brand_id
+            WHERE m.user_id = ?
+            ORDER BY m.date DESC, m.id DESC
+        """, (user_id,))
+        rows = [dict(r) for r in await cur.fetchall()]
+
+        eq_cur = await db.execute("SELECT name FROM equipment ORDER BY name")
+        equip_list = [{"name": r["name"]} for r in await eq_cur.fetchall()]
+
+        br_cur = await db.execute("SELECT name FROM brands ORDER BY name")
+        brand_list = [{"name": r["name"]} for r in await br_cur.fetchall()]
+
+    for r in rows:
+        d = str(r.get("date") or "")
+        qty = int(r.get("quantity") or 1)
+        wg = int(r.get("weight_g") or 0)
+        eq_name = str(r.get("equipment_name") or "— без оборудования")
+        br_name = str(r.get("brand_name") or "— без бренда")
+
+        if d:
+            daily_totals[d] = daily_totals.get(d, 0) + qty
+
+        active_periods = ["all"]
+        if d.startswith(month_prefix):
+            active_periods.append("month")
+        if d and d >= week_start_str:
+            active_periods.append("week")
+        if d == today_str:
+            active_periods.append("day")
+
+        for k in active_periods:
+            periods[k]["qty"] += qty
+            periods[k]["weight_g"] += wg
+            bucket = eq_by_period[k].setdefault(
+                eq_name, {"equipment_name": eq_name, "total_qty": 0, "total_weight_g": 0}
+            )
+            bucket["total_qty"] += qty
+            bucket["total_weight_g"] += wg
+
+        mixes_out.append({
+            "id": r["id"],
+            "date": d,
+            "created_at": r.get("created_at"),
+            "product_name": r["canonical_name"],
+            "emoji": r.get("emoji") or "📦",
+            "equipment_name": eq_name,
+            "brand_name": br_name,
+            "quantity": qty,
+            "weight_g": wg,
+            "weight_formatted": format_weight(wg) if wg else "",
+        })
+
+    sorted_dates = sorted(daily_totals.keys())
+    chart = []
+    cum = 0
+    for d in sorted_dates:
+        day_q = daily_totals[d]
+        cum += day_q
+        dt_obj = date.fromisoformat(d)
+        chart.append({
+            "date": d,
+            "label": f"{dt_obj.day:02d}.{dt_obj.month:02d}",
+            "daily": day_q,
+            "cumulative": cum,
+        })
+
+    eq_sorted = {
+        k: sorted(v.values(), key=lambda x: x["total_qty"], reverse=True)
+        for k, v in eq_by_period.items()
+    }
+
+    return {
+        "ok": True,
+        "today": today_str,
+        "periods": periods,
+        "equipment_by_period": eq_sorted,
+        "chart": chart,
+        "mixes": mixes_out,
+        "filters": {
+            "equipment": equip_list,
+            "brands": brand_list,
+        },
+    }
+
+
+@web.middleware
+async def cors_middleware(request: web.Request, handler):
+    if request.method == "OPTIONS":
+        resp = web.Response(status=204)
+    else:
+        resp = await handler(request)
+    origin = request.headers.get("Origin", "")
+    allowed_origins = {MINI_APP_URL, "https://web.telegram.org", "https://telegram.org"}
+    resp.headers["Access-Control-Allow-Origin"] = origin if origin in allowed_origins else MINI_APP_URL
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Telegram-Init-Data"
+    resp.headers["Vary"] = "Origin"
+    return resp
+
+
+async def api_health(_request: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "db_path": DB_PATH, "mini_app_url": MINI_APP_URL})
+
+
+async def api_dashboard(_request: web.Request) -> web.Response:
+    try:
+        payload = await build_miniapp_dashboard(ADMIN_ID)
+        return web.json_response(payload)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
+async def start_api_server() -> web.AppRunner:
+    app = web.Application(middlewares=[cors_middleware])
+    app.router.add_get("/api/health", api_health)
+    app.router.add_get("/api/dashboard", api_dashboard)
+    app.router.add_options("/api/dashboard", api_dashboard)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, API_HOST, API_PORT)
+    await site.start()
+    return runner

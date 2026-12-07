@@ -1,7 +1,7 @@
 """
 main.py — точка входа.
 Токен берётся из переменной окружения BOT_TOKEN.
-Для локального запуска можно раскомментировать строку ниже.
+Запускает Telegram-бота, планировщик и HTTP API для Mini App.
 """
 
 import asyncio
@@ -11,24 +11,27 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
-from bot import router, init_db, setup_scheduler, scheduler
+from bot import (
+    router,
+    init_db,
+    setup_scheduler,
+    scheduler,
+    start_api_server,
+)
 
-# --- Локальный запуск: раскомментируй и вставь токен ---
-# BOT_TOKEN = "1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-# --- Bothost / сервер: токен из переменной окружения ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 if not BOT_TOKEN:
     raise SystemExit(
         "BOT_TOKEN не найден.\n"
         "Bothost: добавь переменную BOT_TOKEN в панели.\n"
-        "Локально: раскомментируй строку BOT_TOKEN = \"...\" в main.py"
+        "Локально: задай переменную окружения BOT_TOKEN."
     )
 
 
 async def main():
     await init_db()
+    api_runner = await start_api_server()
 
     bot = Bot(
         token=BOT_TOKEN,
@@ -39,13 +42,17 @@ async def main():
 
     setup_scheduler(bot)
 
-    print("Бот запущен")
-    await dp.start_polling(bot)
+    print("Бот и API запущены")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await api_runner.cleanup()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
-        scheduler.shutdown()
+        if scheduler.running:
+            scheduler.shutdown()
         print("Бот остановлен")

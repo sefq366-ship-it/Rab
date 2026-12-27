@@ -1,8 +1,0 @@
-aiogram>=3.31.0
-aiosqlite
-apscheduler
-pytz
-emoji-index>=0.2.0
-rapidfuzz>=3.0
-matplotlib>=3.8.0
-Pillow>=10.0.0
